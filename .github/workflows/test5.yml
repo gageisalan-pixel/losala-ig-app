@@ -1,0 +1,112 @@
+# test5.yml (แก้จาก test4.yml: ปิด Android lint ที่ทำให้ build ล้ม + เลือก zip ตัวล่าสุดตามชื่อ)
+# ใน GitHub ให้สร้างไฟล์ชื่อ  .github/workflows/build.yml  แล้ววางเนื้อหานี้
+# ใช้ได้โดยไม่ต้องแตก zip: อัปโหลด test2.zip (หรือ zip ของโปรเจกต์) ไว้ที่หน้าแรกของ repo เฉยๆ
+# ต้องตั้ง Secrets 3 ตัว: GOOGLE_SERVICES_JSON, CLOUDINARY_CLOUD_NAME, CLOUDINARY_UPLOAD_PRESET
+name: Build Losala Gram APK (from zip)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          ZIP=$(ls *.zip 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$ZIP" ]; then echo "::error::ไม่พบไฟล์ .zip ที่หน้าแรกของ repo (อัปโหลด test2.zip ก่อน)"; exit 1; fi
+          mkdir -p app
+          unzip -q -o "$ZIP" -d app
+          PUB=$(find app -maxdepth 3 -name pubspec.yaml | head -n1)
+          if [ -z "$PUB" ]; then echo "::error::ไม่พบ pubspec.yaml ใน zip"; exit 1; fi
+          echo "PROJECT=$(dirname "$PUB")" >> "$GITHUB_ENV"
+
+      - name: Inject Firebase + Cloudinary settings
+        working-directory: ${{ env.PROJECT }}
+        env:
+          GS: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          CN: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CP: ${{ secrets.CLOUDINARY_UPLOAD_PRESET }}
+        run: |
+          if [ -z "$GS" ]; then echo "::error::ยังไม่ได้ตั้ง Secret ชื่อ GOOGLE_SERVICES_JSON"; exit 1; fi
+          mkdir -p firebase
+          printf '%s' "$GS" > firebase/google-services.json
+          if [ -n "$CN" ]; then sed -i "/^const String cloudinaryCloudName/ s|YOUR_CLOUD_NAME|$CN|" lib/config.dart; fi
+          if [ -n "$CP" ]; then sed -i "/^const String cloudinaryUploadPreset/ s|YOUR_UNSIGNED_PRESET|$CP|" lib/config.dart; fi
+          grep -n "^const String" lib/config.dart | sed 's/=.*/= (set)/'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create Android project files
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          flutter create . --platforms=android --org com.losala --project-name igapp
+          rm -rf test
+
+      - name: Patch Android (Firebase plugin, minSdk, permissions)
+        working-directory: ${{ env.PROJECT }}
+        run: python3 tools/patch_android.py
+
+      - name: Disable Android lint (lint analyzer crashes on release build)
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          python3 - << 'PY'
+          import re, pathlib
+          done = False
+          for name in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              p = pathlib.Path(name)
+              if not p.exists():
+                  continue
+              s = p.read_text(encoding="utf-8")
+              if name.endswith(".kts"):
+                  block = "    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n"
+              else:
+                  block = "    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n"
+              s, n = re.subn(r"(^android\s*\{[^\n]*\n)", lambda m: m.group(1) + block, s, count=1, flags=re.M)
+              if n == 0:
+                  raise SystemExit("android block not found in " + name)
+              p.write_text(s, encoding="utf-8")
+              print("lint disabled in", name)
+              done = True
+              break
+          if not done:
+              raise SystemExit("app/build.gradle not found")
+          PY
+
+      - name: Copy Firebase config + fixed signing key
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          cp firebase/google-services.json android/app/google-services.json
+          mkdir -p ~/.android
+          cp firebase/debug.keystore ~/.android/debug.keystore
+
+      - name: Build APK (separate 32-bit and 64-bit)
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
+
+      - name: Upload 32-bit APK (armeabi-v7a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: LosalaGram-32bit-armeabi-v7a
+          path: ${{ env.PROJECT }}/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+
+      - name: Upload 64-bit APK (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: LosalaGram-64bit-arm64-v8a
+          path: ${{ env.PROJECT }}/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          
